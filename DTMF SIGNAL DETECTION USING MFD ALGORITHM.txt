@@ -1,0 +1,194 @@
+data set  get from me
+
+clc; clear; close all;
+%% ================= SELECT MODEL =================
+modelType = "LSTM"; // change this all model   
+% Options:
+% "LSTM"
+% "CNN"
+% "BILSTM"
+% "ANN"
+% "AUTOENCODER"
+% "TRANSFORMER"
+% "AE_TRANSFORMER"
+%% ================= DATASET LOAD =================
+dataset_loc = 'D:\DTMF_DETECTION\DTMF_detection_KNN-main\augmented_dataset\';
+ads = audioDatastore(dataset_loc,...
+    'IncludeSubfolders',true,...
+    'LabelSource','foldernames');
+ads = shuffle(ads);
+[ads_train, ads_test] = splitEachLabel(ads,0.8);
+%% ================= FEATURE EXTRACTION =================
+lenTrain = length(ads_train.Files);
+features = cell(lenTrain,1);
+reset(ads_train);
+for i = 1:lenTrain
+    [audio, info] = read(ads_train);
+    features{i} = HelperComputeMFCC(audio,info);
+end
+features = vertcat(features{:});
+X = table2array(features(:,1:end-1));
+Y = features.Label;
+numFeatures = size(X,2);
+classes = categories(Y);
+numClasses = numel(classes);
+%% ================= BUILD MODEL =================
+layers = buildModel(modelType,numFeatures,numClasses);
+options = trainingOptions('adam',...
+    'MaxEpochs',40,...
+    'MiniBatchSize',64,...
+    'Shuffle','every-epoch',...
+    'Verbose',false);
+%% ================= K-FOLD VALIDATION =================
+k = 5;
+cv = cvpartition(Y,'KFold',k);
+YPred_all = categorical([]);
+YTrue_all = categorical([]);
+score_all = [];
+for fold = 1:k
+    trainIdx = training(cv,fold);
+    valIdx   = test(cv,fold);
+    XTrain = num2cell(X(trainIdx,:)',1)';
+    YTrain = Y(trainIdx);
+    XVal = num2cell(X(valIdx,:)',1)';
+    YVal = Y(valIdx);
+    net = trainNetwork(XTrain,YTrain,layers,options);
+    [YPred,score] = classify(net,XVal);
+    YPred_all = [YPred_all; YPred];
+    YTrue_all = [YTrue_all; YVal];
+    score_all = [score_all; score];
+end
+%% ================= VALIDATION MATRIX =================
+figure;
+confusionchart(YTrue_all,YPred_all,...
+    'Title',modelType + " Validation Confusion Matrix");
+%% ================= FINAL TRAIN =================
+XTrainFull = num2cell(X',1)';
+trainedNet = trainNetwork(XTrainFull,Y,layers,options);
+%% ================= TEST FEATURE EXTRACTION =================
+lenTest = length(ads_test.Files);
+featuresTest = cell(lenTest,1);
+reset(ads_test);
+for i = 1:lenTest
+    [audio, info] = read(ads_test);
+    featuresTest{i} = HelperComputeMFCC(audio,info);
+end
+featuresTest = vertcat(featuresTest{:});
+XTest = table2array(featuresTest(:,1:end-1));
+YTest = featuresTest.Label;
+XTest = num2cell(XTest',1)';
+%% ================= TEST PREDICTION =================
+[YPredTest,scoreTest] = classify(trainedNet,XTest);
+figure;
+confusionchart(YTest,YPredTest,...
+    'Title',modelType + " Test Confusion Matrix");
+%% ================= METRICS =================
+[precision, recall, f1] = computeMetrics(YTest,YPredTest);
+ResultTable = table(classes,precision,recall,f1);
+disp(ResultTable);
+%% ================= ROC =================
+figure; hold on;
+for i = 1:numClasses
+    [Xroc,Yroc,~,AUC] = perfcurve(YTrue_all,score_all(:,i),classes{i});
+    plot(Xroc,Yroc);
+end
+title(modelType + " ROC Curve");
+legend(classes);
+grid on;
+%% ================= MODEL BUILDER =================
+function layers = buildModel(type,numFeatures,numClasses)
+switch type
+%% ---------- LSTM ----------
+case "LSTM"
+layers = [
+sequenceInputLayer(numFeatures)
+lstmLayer(120,'OutputMode','last')
+fullyConnectedLayer(numClasses)
+softmaxLayer
+classificationLayer];
+%% ---------- CNN ----------
+case "CNN"
+layers = [
+sequenceInputLayer(numFeatures)
+convolution1dLayer(3,64,'Padding','same')
+reluLayer
+globalAveragePooling1dLayer
+fullyConnectedLayer(numClasses)
+softmaxLayer
+classificationLayer];
+%% ---------- BiLSTM ----------
+case "BILSTM"
+layers = [
+sequenceInputLayer(numFeatures)
+bilstmLayer(120,'OutputMode','last')
+fullyConnectedLayer(numClasses)
+softmaxLayer
+classificationLayer];
+%% ---------- ANN ----------
+case "ANN"
+layers = [
+featureInputLayer(numFeatures)
+fullyConnectedLayer(128)
+reluLayer
+fullyConnectedLayer(64)
+reluLayer
+fullyConnectedLayer(numClasses)
+softmaxLayer
+classificationLayer];
+%% ---------- AUTOENCODER ----------
+case "AUTOENCODER"
+layers = [
+featureInputLayer(numFeatures)
+fullyConnectedLayer(64)
+reluLayer
+fullyConnectedLayer(32)
+reluLayer
+fullyConnectedLayer(64)
+reluLayer
+fullyConnectedLayer(numClasses)
+softmaxLayer
+classificationLayer];
+%% ---------- TRANSFORMER ----------
+case "TRANSFORMER"
+layers = [
+sequenceInputLayer(numFeatures)
+selfAttentionLayer(4,64)
+fullyConnectedLayer(numClasses)
+softmaxLayer
+classificationLayer];
+%% ---------- AE + TRANSFORMER ----------
+case "AE_TRANSFORMER"
+layers = [
+sequenceInputLayer(numFeatures)
+fullyConnectedLayer(64)
+reluLayer
+selfAttentionLayer(4,64)
+fullyConnectedLayer(numClasses)
+softmaxLayer
+classificationLayer];
+end
+end
+%% ================= MFCC =================
+function t = HelperComputeMFCC(data, info)
+Fs = info.SampleRate;
+data = data / max(abs(data)+eps);
+coeffs = mfcc(data,Fs,'NumCoeffs',13);
+meanMFCC = mean(coeffs,1);
+s = struct();
+for k = 1:length(meanMFCC)
+    s.(sprintf("MFCC_%d",k)) = meanMFCC(k);
+end
+s.Label = info.Label;
+t = struct2table(s);
+end
+%% ================= METRICS =================
+function [precision, recall, f1] = computeMetrics(YTrue,YPred)
+cm = confusionmat(YTrue,YPred);
+TP = diag(cm);
+FP = sum(cm,1)' - TP;
+FN = sum(cm,2) - TP;
+precision = TP ./ (TP+FP+eps);
+recall = TP ./ (TP+FN+eps);
+f1 = 2*(precision.*recall)./(precision+recall+eps);
+end
+   full code for all  other models like lstm, cnn, bilstm,
